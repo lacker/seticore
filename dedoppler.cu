@@ -13,49 +13,6 @@
 #include "util.h"
 
 /*
-  Gather information about the top hits.
-
-  The eventual goal is for every frequency freq, we want:
-
-  top_path_sums[freq] to contain the largest path sum that starts at freq
-  top_drift_blocks[freq] to contain the drift block of that path
-  top_path_offsets[freq] to contain the path offset of that path
-
-  path_sums[path_offset][freq] contains one path sum.
-  (In row-major order.)
-  So we are just taking the max along a column and carrying some
-  metadata along as we find it. One thread per freq.
-
-  The function ignores data corresponding to invalid paths. See
-  comments in taylor.cu for details.
-*/
-__global__ void findTopPathSums(const float* path_sums, int num_timesteps, int num_freqs,
-                                int drift_block, float* top_path_sums,
-                                int* top_drift_blocks, int* top_path_offsets) {
-  int freq = blockIdx.x * blockDim.x + threadIdx.x;
-  if (freq < 0 || freq >= num_freqs) {
-    return;
-  }
-
-  for (int path_offset = 0; path_offset < num_timesteps; ++path_offset) {
-    // Check if the last frequency in this path is out of bounds
-    int last_freq = (num_timesteps - 1) * drift_block + path_offset + freq;
-    if (last_freq < 0 || last_freq >= num_freqs) {
-      // No more of these paths can be valid, either
-      return;
-    }
-
-    float path_sum = path_sums[num_freqs * path_offset + freq];
-    if (path_sum > top_path_sums[freq]) {
-      top_path_sums[freq] = path_sum;
-      top_drift_blocks[freq] = drift_block;
-      top_path_offsets[freq] = path_offset;
-    }
-  }
-}
-
-
-/*
   Sum the columns of a two-dimensional array.
   input is a (num_timesteps x num_freqs) array, stored in row-major order.
   sums is an array of size num_freqs.
@@ -65,10 +22,11 @@ __global__ void sumColumns(const float* input, float* sums, int num_timesteps, i
   if (freq < 0 || freq >= num_freqs) {
     return;
   }
-  sums[freq] = 0.0;
+  float sum = 0.0f;
   for (int i = freq; i < num_timesteps * num_freqs; i += num_freqs) {
-    sums[freq] += input[i];
+    sum += input[i];
   }
+  sums[freq] = sum;
 }
 
 
@@ -204,39 +162,47 @@ void Dedopplerer::search(const FilterbankBuffer& input,
   // we pick the top hits separately for each coarse channel
   cudaMemsetAsync(gpu_top_path_sums, 0, num_channels * sizeof(float));
 
-  sumColumns<<<grid_size, CUDA_MAX_THREADS>>>(input.data, gpu_column_sums,
+  // On systems with host-backed managed memory, rereading a large input
+  // over PCIe for every drift block can dominate the whole search. The
+  // fused tree for <=32 rows uses neither scratch array. Stage once there
+  // and retain the original for any subsequent event cutouts.
+  const float* samples = input.data;
+  if (input.managed && rounded_num_timesteps <= 32 &&
+      max_drift_block - min_drift_block >= 4) {
+    cudaError_t err = cudaMemcpyAsync(buffer1, samples, input.bytes, cudaMemcpyDefault);
+    if (err != cudaSuccess) {
+      cerr << "staging search input: " << cudaGetErrorString(err) << endl;
+      exit(2);
+    }
+    samples = buffer1;
+  }
+  sumColumns<<<grid_size, CUDA_MAX_THREADS>>>(samples, gpu_column_sums,
                                               rounded_num_timesteps, num_channels);
   checkCuda("sumColumns");
   
+  // The CPU needs only column sums to compute the detection threshold.
+  // Finish this copy early so normalization can overlap the Taylor trees.
+  cudaMemcpy(cpu_column_sums, gpu_column_sums,
+             num_channels * sizeof(float), cudaMemcpyDeviceToHost);
+  checkCuda("column sums d->h");
+
   int mid = num_channels / 2;
 
   // Do the Taylor tree algorithm for each drift block
   for (int drift_block = min_drift_block; drift_block <= max_drift_block; ++drift_block) {
-    // Calculate Taylor sums
-    const float* taylor_sums = optimizedTaylorTree(input.data, buffer1, buffer2,
-                                                   rounded_num_timesteps, num_channels,
-                                                   drift_block);
-
-    // Track the best sums
-    findTopPathSums<<<grid_size, CUDA_MAX_THREADS>>>(taylor_sums, rounded_num_timesteps,
-                                                     num_channels, drift_block,
-                                                     gpu_top_path_sums,
-                                                     gpu_top_drift_blocks,
-                                                     gpu_top_path_offsets);
-    checkCuda("findTopPathSums");
+    searchTaylorTree(samples, buffer1, buffer2, rounded_num_timesteps,
+                     num_channels, drift_block, gpu_top_path_sums,
+                     gpu_top_drift_blocks, gpu_top_path_offsets);
   }
 
-  // Now that we have done all the GPU processing for one coarse
-  // channel, we can copy the data back to host memory.
-  // These copies are not async, so they will synchronize to the default stream.
-  cudaMemcpy(cpu_column_sums, gpu_column_sums,
-             num_channels * sizeof(float), cudaMemcpyDeviceToHost);
-  cudaMemcpy(cpu_top_path_sums, gpu_top_path_sums,
-             num_channels * sizeof(float), cudaMemcpyDeviceToHost);
-  cudaMemcpy(cpu_top_drift_blocks, gpu_top_drift_blocks,
-             num_channels * sizeof(int), cudaMemcpyDeviceToHost);
-  cudaMemcpy(cpu_top_path_offsets, gpu_top_path_offsets,
-             num_channels * sizeof(int), cudaMemcpyDeviceToHost);
+  // These pinned arrays are independent of the CPU normalization below.
+  // Queue all three transfers after the last search kernel.
+  cudaMemcpyAsync(cpu_top_path_sums, gpu_top_path_sums,
+                  num_channels * sizeof(float), cudaMemcpyDeviceToHost, 0);
+  cudaMemcpyAsync(cpu_top_drift_blocks, gpu_top_drift_blocks,
+                  num_channels * sizeof(int), cudaMemcpyDeviceToHost, 0);
+  cudaMemcpyAsync(cpu_top_path_offsets, gpu_top_path_offsets,
+                  num_channels * sizeof(int), cudaMemcpyDeviceToHost, 0);
   checkCuda("dedoppler d->h memcpy");
   
   // Use the central 90% of the column sums to calculate standard deviation.
@@ -262,6 +228,14 @@ void Dedopplerer::search(const FilterbankBuffer& input,
   float std_dev = sqrt(accum / (last + 1 - first));
 
     
+  // Wait for the queued path results before inspecting any candidate.
+  cudaError_t status = cudaStreamSynchronize(0);
+  if (status != cudaSuccess) {
+    logErrorTimestamp();
+    cerr << "dedoppler path results: " << cudaGetErrorString(status) << endl;
+    exit(2);
+  }
+
   // We consider two hits to be duplicates if the distance in their
   // frequency indexes is less than window_size. We only want to
   // output the largest representative of any set of duplicates.

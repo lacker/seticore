@@ -188,12 +188,58 @@ __host__ __device__ constexpr int tileBlockWidth(int num_timesteps) {
   return tileWidth(num_timesteps) - num_timesteps;
 }
 
+// For a search, keep just the winning path while doing the last Taylor
+// addition. Each thread owns one output channel across this drift block.
+// The full tree is still available for incoherent power and other callers.
+__device__ __forceinline__ void selectTopPath(
+    const float* source, int length, int stride, int chan, int freq,
+    int num_channels, int drift, int shift, float* sums, int* blocks, int* offsets) {
+  const int first_end = freq + (length - 1) * drift;
+  // Preserve the original search's early exit at the first invalid endpoint.
+  if (first_end < 0 || first_end >= num_channels) return;
+
+  float best = sums[freq];
+  int winner = -1;
+  // Same additions as taylorOneStepOneChannel. For shared tiles unmapDrift
+  // already applied the shift. Strict comparison keeps the first winner on ties.
+  for (int offset = 0; offset < length; ++offset) {
+    if (first_end + offset >= num_channels) break;
+    int half = offset / 2;
+    int second = chan + shift + (offset + 1) / 2;
+    float value = source[half * stride + chan] +
+                  source[(half + length / 2) * stride + second];
+    if (value > best) {
+      best = value;
+      winner = offset;
+    }
+  }
+  if (winner >= 0) {
+    sums[freq] = best;
+    blocks[freq] = drift;
+    offsets[freq] = winner;
+  }
+}
+
+__global__ void finishTaylorSearch(const float* halves, int length,
+                                    int num_channels, int drift, float* sums,
+                                    int* blocks, int* offsets) {
+  int freq = blockIdx.x * blockDim.x + threadIdx.x;
+  if (freq >= num_channels) return;
+  selectTopPath(halves, length, num_channels, freq, freq, num_channels, drift,
+                drift * (length / 2), sums, blocks, offsets);
+}
+
 /*
-  A helper macro, for unrolling the loop inside tiledTaylorKernel
+  Only the non-overlapping part of a tile writes results. The remaining
+  columns supply neighboring channels for the recursive additions.
  */
 #define TILED_OUTPUT(buffer, n) \
   if (num_timesteps == n) { \
-    if (chan <= tile_block_width && chan + block_start < num_channels) { \
+    if (chan >= tile_block_width || chan + block_start >= num_channels) return; \
+    if (select_top) { \
+      selectTopPath(buffer, n, tile_width, chan, chan + block_start, \
+                    num_channels, drift, 0, output, blocks, offsets); \
+    } else { \
       taylorOneStepOneChannel(buffer, output_start, chan, num_timesteps, \
                               tile_width, num_channels, n, 0); \
     } \
@@ -215,9 +261,10 @@ __host__ __device__ constexpr int tileBlockWidth(int num_timesteps) {
 
  In testing, unrolling this loop really did help, about 20% speedup.
 */
-template<int num_timesteps>
+template<int num_timesteps, bool select_top = false>
 __global__ void tiledTaylorKernel(const float* input, float* output,
-                                  int num_channels, int drift) {
+                                  int num_channels, int drift,
+                                  int* blocks = nullptr, int* offsets = nullptr) {
   const int tile_width = tileWidth(num_timesteps);
   const int tile_block_width = tileBlockWidth(num_timesteps);
   __shared__ float buffer1[num_timesteps * tile_width];
@@ -258,28 +305,30 @@ __global__ void tiledTaylorKernel(const float* input, float* output,
   Valid num_timesteps are listed explicitly to ensure that nvcc
   compiles the kernel for all possible templates.
  */
-void tiledTaylorTree(const float* input, float* output, int num_timesteps,
-                     int num_channels, int drift_block) {
+template<bool select_top>
+static void runTiledTaylor(const float* input, float* output, int num_timesteps,
+                           int num_channels, int drift_block,
+                           int* blocks, int* offsets) {
   int tile_width = tileWidth(num_timesteps);
   int tile_block_width = tileBlockWidth(num_timesteps);
   int num_blocks = (num_channels + tile_block_width - 1) / tile_block_width;
   
   switch(num_timesteps) {
   case 4:
-    tiledTaylorKernel<4><<<num_blocks, tile_width>>>
-      (input, output, num_channels, drift_block);
+    tiledTaylorKernel<4, select_top><<<num_blocks, tile_width>>>
+      (input, output, num_channels, drift_block, blocks, offsets);
     break;
   case 8:
-    tiledTaylorKernel<8><<<num_blocks, tile_width>>>
-      (input, output, num_channels, drift_block);
+    tiledTaylorKernel<8, select_top><<<num_blocks, tile_width>>>
+      (input, output, num_channels, drift_block, blocks, offsets);
     break;
   case 16:
-    tiledTaylorKernel<16><<<num_blocks, tile_width>>>
-      (input, output, num_channels, drift_block);
+    tiledTaylorKernel<16, select_top><<<num_blocks, tile_width>>>
+      (input, output, num_channels, drift_block, blocks, offsets);
     break;
   case 32:
-    tiledTaylorKernel<32><<<num_blocks, tile_width>>>
-      (input, output, num_channels, drift_block);
+    tiledTaylorKernel<32, select_top><<<num_blocks, tile_width>>>
+      (input, output, num_channels, drift_block, blocks, offsets);
     break;
   default:
     cerr << "cannot run tiledTaylorTree on num_timesteps = " << num_timesteps << endl;
@@ -289,14 +338,21 @@ void tiledTaylorTree(const float* input, float* output, int num_timesteps,
   checkCuda("tiledTaylorTree");
 }
 
+void tiledTaylorTree(const float* input, float* output, int num_timesteps,
+                     int num_channels, int drift_block) {
+  runTiledTaylor<false>(input, output, num_timesteps, num_channels, drift_block,
+                        nullptr, nullptr);
+}
+
 /*
-  Runs the tiled algorithm up to length-32 paths, then step by step
-  afterwards.
+  Run the tiles, then advance up to final_length. Search stops one round
+  early so that the last additions can feed peak selection directly.
 
   TODO: we could do some sort of tiling for the subsequent stage as well.
  */
-const float* twoStageTaylorTree(const float* input, float* buffer1, float* buffer2,
-                                int num_timesteps, int num_channels, int drift_block) {
+static float* partialTaylorTree(const float* input, float* buffer1, float* buffer2,
+                                int num_timesteps, int num_channels, int drift_block,
+                                int final_length) {
   assert(num_timesteps >= 64);
   assert(isPowerOfTwo(num_timesteps));
 
@@ -315,7 +371,7 @@ const float* twoStageTaylorTree(const float* input, float* buffer1, float* buffe
   float* target = buffer2;  
   int grid_size = (num_channels + CUDA_MAX_THREADS - 1) / CUDA_MAX_THREADS;
 
-  for (int path_length = 64; path_length <= num_timesteps; path_length *= 2) {
+  for (int path_length = 64; path_length <= final_length; path_length *= 2) {
     oneStepTaylorKernel<<<grid_size, CUDA_MAX_THREADS>>>
       (source, target, num_timesteps, num_channels, path_length, drift_block); 
     checkCuda("second stage: oneStepTaylorKernel");
@@ -324,6 +380,33 @@ const float* twoStageTaylorTree(const float* input, float* buffer1, float* buffe
   }
   
   return source;
+}
+
+const float* twoStageTaylorTree(const float* input, float* buffer1, float* buffer2,
+                                int num_timesteps, int num_channels, int drift_block) {
+  return partialTaylorTree(input, buffer1, buffer2, num_timesteps, num_channels,
+                           drift_block, num_timesteps);
+}
+
+void searchTaylorTree(const float* input, float* buffer1, float* buffer2,
+                      int num_timesteps, int num_channels, int drift_block,
+                      float* sums, int* blocks, int* offsets) {
+  if (num_timesteps >= 4 && num_timesteps <= 32) {
+    runTiledTaylor<true>(input, sums, num_timesteps, num_channels, drift_block,
+                         blocks, offsets);
+    return;
+  }
+  // With two timesteps the input rows are already the two half trees.
+  const float* halves = input;
+  if (num_timesteps > 2) {
+    halves = partialTaylorTree(input, buffer1, buffer2, num_timesteps,
+                               num_channels, drift_block, num_timesteps / 2);
+  }
+  const int threads = 256;
+  int grid = (num_channels + threads - 1) / threads;
+  finishTaylorSearch<<<grid, threads>>>(halves, num_timesteps, num_channels,
+                                        drift_block, sums, blocks, offsets);
+  checkCuda("finishTaylorSearch");
 }
 
 /*

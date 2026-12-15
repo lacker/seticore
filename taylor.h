@@ -129,3 +129,9 @@ const float* twoStageTaylorTree(const float* input, float* buffer, float* output
 const float* optimizedTaylorTree(const float* source_buffer,
                                  float* buffer1, float* buffer2,
                                  int num_timesteps, int num_channels, int drift_block);
+
+// Search one drift block. Update per-channel maxima and their metadata
+// in place, with the smallest offset winning ties within a drift block.
+void searchTaylorTree(const float* input, float* buffer1, float* buffer2,
+                      int num_timesteps, int num_channels, int drift_block,
+                      float* sums, int* blocks, int* offsets);
